@@ -28,6 +28,7 @@ The script in this repository does not modify the original TTMediaBot project, i
 *   **Easy Setup**: Installs Docker (Debian/Ubuntu) if missing.
 *   **Multi-Bot Support**: Run multiple bots with separate configurations and cookies.
 *   **Resource Control**: Limit CPU and Memory usage per bot.
+*   **Cleaner Audio Logs**: Runs the container with the same quiet audio startup strategy used in the maintained local helper.
 *   **Simple Commands**: Intuitive commands to create, run, and manage bots.
 
 ---
@@ -70,6 +71,7 @@ sudo ./tthelper.sh run <folder_name>
     *   Finds the folder (e.g., `my_bot`) in the current directory.
     *   Creates and starts a Docker container with the same name.
     *   Mounts the folder so the bot uses your `config.json` and `cookies.txt`.
+    *   Applies the helper's managed runtime command so PulseAudio and mpv audio backend logs stay quiet in normal operation.
 
 ### 3. Manage Bots
 *   **Stop a bot**:

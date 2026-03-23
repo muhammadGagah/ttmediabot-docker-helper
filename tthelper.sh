@@ -5,6 +5,7 @@ export DOCKER_BUILDKIT=1
 IMAGE_REPO="mgagah21/ttmediabot"
 IMAGE_TAG="${TTMB_TAG:-latest}"
 IMAGE_NAME="${IMAGE_REPO}:${IMAGE_TAG}"
+TTMB_RUNTIME_CMD='rm -rf /tmp/* && pulseaudio --daemon --exit-idle-time=-1 >/tmp/ttmediabot-pulseaudio.stdout 2>/tmp/ttmediabot-pulseaudio.stderr || { cat /tmp/ttmediabot-pulseaudio.stderr; exit 1; } && sleep 2 && ./TTMediaBot.sh -c data/config.json --cache data/TTMediaBotCache.dat --log data/TTMediaBot.log'
 
 command_exists() { command -v "$1" >/dev/null 2>&1; }
 
@@ -295,6 +296,11 @@ run_bot_from_dir() {
     echo "Applying resource limits: $DOCKER_LIMITS"
   fi
 
+  local -a RUNTIME_ENV=(
+    -e "TTMEDIABOT_MPV_AO=pulse"
+    -e "TTMEDIABOT_SUPPRESS_NATIVE_AUDIO_STDERR=1"
+  )
+
   docker run --rm --network host -v "${BOT_DIR}:/home/ttbot/data" --user root "$IMAGE_NAME" \
     chown -R ttbot:ttbot /home/ttbot/data
 
@@ -304,7 +310,9 @@ run_bot_from_dir() {
     --restart unless-stopped \
     ${DOCKER_LIMITS} \
     -v "${BOT_DIR}:/home/ttbot/data" \
-    "$IMAGE_NAME"
+    "${RUNTIME_ENV[@]}" \
+    "$IMAGE_NAME" \
+    sh -c "$TTMB_RUNTIME_CMD"
 
   echo "Container '$NAME' started with host networking, using data dir: $BOT_DIR"
 }
