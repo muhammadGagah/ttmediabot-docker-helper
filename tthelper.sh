@@ -9,7 +9,9 @@ POT_PROVIDER_IMAGE="${TTMB_POT_IMAGE:-brainicism/bgutil-ytdlp-pot-provider:1.3.1
 POT_PROVIDER_CONTAINER="${TTMB_POT_CONTAINER:-ttmediabot-pot-provider}"
 POT_PROVIDER_URL="${TTMB_POT_URL:-http://127.0.0.1:4416}"
 POT_PROVIDER_BIND="${TTMB_POT_BIND:-127.0.0.1:4416:4416}"
-POT_PROVIDER_ENABLED="${TTMB_POT_ENABLED:-1}"
+POT_PROVIDER_ENABLED="${TTMB_POT_ENABLED:-0}"
+POT_PROVIDER_ENV_EXPLICIT="${TTMB_POT_ENABLED+x}"
+POT_PROVIDER_ENABLED_FILE=".pot-provider-enabled"
 POT_PROVIDER_DISABLED_FILE=".pot-provider-disabled"
 UPDATE_BUILDER_CONTAINER="${TTMB_UPDATE_CONTAINER:-ttmediabot-update-builder}"
 TTMB_RUNTIME_CMD='rm -rf /tmp/* && pulseaudio --daemon --exit-idle-time=-1 >/tmp/ttmediabot-pulseaudio.stdout 2>/tmp/ttmediabot-pulseaudio.stderr || { cat /tmp/ttmediabot-pulseaudio.stderr; exit 1; } && sleep 2 && ./TTMediaBot.sh -c data/config.json --cache data/TTMediaBotCache.dat --log data/TTMediaBot.log'
@@ -146,9 +148,20 @@ pull_image() {
     OLD_BOT_IMAGE_IDS["$CONTAINER_IMAGE_ID"]=1
   done
 
+  local POT_NEEDED=0
+  if pot_globally_enabled; then
+    POT_NEEDED=1
+  fi
+  for NAME in "${BOT_NAMES[@]}"; do
+    if pot_enabled_for_bot "./${NAME}"; then
+      POT_NEEDED=1
+      break
+    fi
+  done
+
   local POT_CAN_RECREATE=0
   local POT_WAS_RUNNING=false
-  if pot_globally_enabled && docker container inspect "$POT_PROVIDER_CONTAINER" >/dev/null 2>&1; then
+  if [[ "$POT_NEEDED" -eq 1 ]] && docker container inspect "$POT_PROVIDER_CONTAINER" >/dev/null 2>&1; then
     local POT_CURRENT_IMAGE
     POT_CURRENT_IMAGE=$(docker container inspect --format '{{.Config.Image}}' "$POT_PROVIDER_CONTAINER")
     if [[ "$POT_CURRENT_IMAGE" == "$POT_PROVIDER_IMAGE" ]]; then
@@ -166,7 +179,7 @@ pull_image() {
   NEW_BOT_IMAGE_ID=$(get_image_id "$IMAGE_NAME")
   echo "Image $IMAGE_NAME is up to date."
 
-  if pot_globally_enabled; then
+  if [[ "$POT_NEEDED" -eq 1 ]]; then
     echo "Pulling PO Token Provider image $POT_PROVIDER_IMAGE..."
     docker pull "$POT_PROVIDER_IMAGE"
     NEW_POT_IMAGE_ID=$(get_image_id "$POT_PROVIDER_IMAGE")
@@ -178,7 +191,7 @@ pull_image() {
       cleanup_replaced_image "$OLD_IMAGE_ID" "$NEW_POT_IMAGE_ID" "PO Token Provider"
     done
   else
-    echo "PO Token Provider is globally disabled; skipping its image pull and recreation."
+    echo "PO Token Provider is disabled for all recreated bots; skipping its image pull and recreation."
   fi
 
   if [[ ${#BOT_NAMES[@]} -eq 0 ]]; then
@@ -224,7 +237,17 @@ pot_globally_enabled() {
 
 pot_enabled_for_bot() {
   local BOT_DIR="$1"
-  pot_globally_enabled && [[ ! -f "$BOT_DIR/$POT_PROVIDER_DISABLED_FILE" ]]
+  if [[ -n "$POT_PROVIDER_ENV_EXPLICIT" ]]; then
+    pot_globally_enabled
+    return
+  fi
+  if [[ -f "$BOT_DIR/$POT_PROVIDER_DISABLED_FILE" ]]; then
+    return 1
+  fi
+  if [[ -f "$BOT_DIR/$POT_PROVIDER_ENABLED_FILE" ]]; then
+    return 0
+  fi
+  pot_globally_enabled
 }
 
 ensure_pot_provider_image_exists() {
@@ -328,6 +351,7 @@ configure_bot_pot() {
   fi
 
   local BOT_DIR="./${NAME}"
+  local ENABLED_FILE="$BOT_DIR/$POT_PROVIDER_ENABLED_FILE"
   local DISABLED_FILE="$BOT_DIR/$POT_PROVIDER_DISABLED_FILE"
   if [[ ! -d "$BOT_DIR" ]]; then
     echo "Folder '$BOT_DIR' not found."
@@ -337,9 +361,11 @@ configure_bot_pot() {
   case "${ACTION,,}" in
     on)
       rm -f -- "$DISABLED_FILE"
+      touch "$ENABLED_FILE"
       echo "PO Token Provider enabled for '$NAME'."
       ;;
     off)
+      rm -f -- "$ENABLED_FILE"
       touch "$DISABLED_FILE"
       echo "PO Token Provider disabled for '$NAME'."
       ;;
@@ -917,13 +943,13 @@ Usage:
   sudo $0 update [--all|<name>]
                             Build one updated image, then recreate all or one bot
   sudo $0 pot <folder> <on|off|status>
-                       Configure PO Token Provider for one bot (default: on)
+                       Configure PO Token Provider for one bot (default: off)
   sudo $0 pot-status       Show the shared PO Token Provider container status
   sudo $0 pot-logs         Tail logs from the shared PO Token Provider
 
 Env:
   TTMB_TAG            Override image tag (default: $IMAGE_TAG)
-  TTMB_POT_ENABLED    Enable provider globally: 1/0 (default: 1)
+  TTMB_POT_ENABLED    Override provider for this command: 1/0 (default: 0/off)
   TTMB_POT_IMAGE      Override provider image (default: $POT_PROVIDER_IMAGE)
   TTMB_POT_CONTAINER  Override provider container name (default: $POT_PROVIDER_CONTAINER)
   TTMB_POT_URL        URL passed to TTMediaBot (default: $POT_PROVIDER_URL)
@@ -938,9 +964,9 @@ Examples:
   sudo $0 logs ttbot
   sudo $0 update --all
   sudo $0 update ttbot
-  sudo $0 pot premiumbot off
-  sudo $0 stop premiumbot && sudo $0 run premiumbot
-  sudo TTMB_POT_ENABLED=0 $0 run premiumbot
+  sudo $0 pot standardbot on
+  sudo $0 stop standardbot && sudo $0 run standardbot
+  sudo TTMB_POT_ENABLED=1 $0 run standardbot
   sudo TTMB_TAG=v19.0 $0 run mybot
 USAGE
     ;;
