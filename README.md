@@ -80,11 +80,21 @@ sudo ./tthelper.sh run <folder_name>
 
 The provider is **disabled by default**, so YouTube Premium users do not need to change anything. A bot without an explicit provider setting is created with `YTDLP_NO_PLUGINS=1`, preventing the installed bgutil plugin from loading.
 
-For a non-Premium bot that needs PO tokens, enable the provider persistently:
+For a non-Premium bot that needs PO tokens, download the provider image before stopping or recreating an existing bot. This keeps the bot running while the first, potentially slow download completes:
 
 ```bash
+sudo docker pull brainicism/bgutil-ytdlp-pot-provider:1.3.1-deno
 sudo ./tthelper.sh pot <folder_name> on
 sudo ./tthelper.sh stop <folder_name>
+sudo ./tthelper.sh run <folder_name>
+```
+
+Wait until `docker pull` finishes before running `stop`. The first compressed download is approximately 102 MiB on amd64 or 114 MiB on arm64. Other bots with the provider enabled reuse the same local image and shared provider container.
+
+To cancel a provider image pull that is running in the foreground, press `Ctrl+C`. Docker keeps layers that have already finished downloading, while an unfinished layer might be downloaded again when you retry. Run the same standalone `docker pull` command again and wait for it to finish. If you already ran `pot <folder_name> on` and stopped the bot, the setting remains enabled, so you only need to start it again afterward:
+
+```bash
+sudo docker pull brainicism/bgutil-ytdlp-pot-provider:1.3.1-deno
 sudo ./tthelper.sh run <folder_name>
 ```
 
