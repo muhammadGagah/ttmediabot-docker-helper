@@ -5,6 +5,13 @@ export DOCKER_BUILDKIT=1
 IMAGE_REPO="mgagah21/ttmediabot"
 IMAGE_TAG="${TTMB_TAG:-latest}"
 IMAGE_NAME="${IMAGE_REPO}:${IMAGE_TAG}"
+POT_PROVIDER_IMAGE="${TTMB_POT_IMAGE:-brainicism/bgutil-ytdlp-pot-provider:1.3.1-deno}"
+POT_PROVIDER_CONTAINER="${TTMB_POT_CONTAINER:-ttmediabot-pot-provider}"
+POT_PROVIDER_URL="${TTMB_POT_URL:-http://127.0.0.1:4416}"
+POT_PROVIDER_BIND="${TTMB_POT_BIND:-127.0.0.1:4416:4416}"
+POT_PROVIDER_ENABLED="${TTMB_POT_ENABLED:-1}"
+POT_PROVIDER_DISABLED_FILE=".pot-provider-disabled"
+UPDATE_BUILDER_CONTAINER="${TTMB_UPDATE_CONTAINER:-ttmediabot-update-builder}"
 TTMB_RUNTIME_CMD='rm -rf /tmp/* && pulseaudio --daemon --exit-idle-time=-1 >/tmp/ttmediabot-pulseaudio.stdout 2>/tmp/ttmediabot-pulseaudio.stderr || { cat /tmp/ttmediabot-pulseaudio.stderr; exit 1; } && sleep 2 && ./TTMediaBot.sh -c data/config.json --cache data/TTMediaBotCache.dat --log data/TTMediaBot.log'
 
 command_exists() { command -v "$1" >/dev/null 2>&1; }
@@ -67,6 +74,311 @@ ensure_image_exists() {
   else
     echo "Image $IMAGE_NAME already available locally."
   fi
+}
+
+list_bot_container_names() {
+  local NAME CONFIG_IMAGE
+  while IFS= read -r NAME; do
+    [[ -n "$NAME" ]] || continue
+    CONFIG_IMAGE=$(docker container inspect --format '{{.Config.Image}}' "$NAME")
+    if [[ "$CONFIG_IMAGE" == "$IMAGE_NAME" ]]; then
+      printf '%s\n' "$NAME"
+    fi
+  done < <(docker ps -a --format '{{.Names}}')
+}
+
+get_image_id() {
+  docker image inspect --format '{{.Id}}' "$1" 2>/dev/null || true
+}
+
+image_is_used_by_container() {
+  local IMAGE_ID="$1"
+  local CONTAINER_ID CONTAINER_IMAGE_ID
+  while IFS= read -r CONTAINER_ID; do
+    [[ -n "$CONTAINER_ID" ]] || continue
+    CONTAINER_IMAGE_ID=$(docker container inspect --format '{{.Image}}' "$CONTAINER_ID")
+    if [[ "$CONTAINER_IMAGE_ID" == "$IMAGE_ID" ]]; then
+      return 0
+    fi
+  done < <(docker ps -aq)
+  return 1
+}
+
+cleanup_replaced_image() {
+  local OLD_IMAGE_ID="$1"
+  local NEW_IMAGE_ID="$2"
+  local DESCRIPTION="$3"
+
+  if [[ -z "$OLD_IMAGE_ID" || "$OLD_IMAGE_ID" == "$NEW_IMAGE_ID" ]]; then
+    return
+  fi
+  if image_is_used_by_container "$OLD_IMAGE_ID"; then
+    echo "Keeping previous $DESCRIPTION image $OLD_IMAGE_ID because a container still uses it."
+    return
+  fi
+  if docker image rm "$OLD_IMAGE_ID" >/dev/null; then
+    echo "Removed unused previous $DESCRIPTION image $OLD_IMAGE_ID."
+  else
+    echo "Previous $DESCRIPTION image $OLD_IMAGE_ID is unused but could not be removed safely." >&2
+  fi
+}
+
+pull_image() {
+  local NEW_BOT_IMAGE_ID NEW_POT_IMAGE_ID OLD_IMAGE_ID CONTAINER_IMAGE_ID
+  local -A OLD_BOT_IMAGE_IDS=()
+  local -A OLD_POT_IMAGE_IDS=()
+  OLD_IMAGE_ID=$(get_image_id "$IMAGE_NAME")
+  if [[ -n "$OLD_IMAGE_ID" ]]; then
+    OLD_BOT_IMAGE_IDS["$OLD_IMAGE_ID"]=1
+  fi
+  OLD_IMAGE_ID=$(get_image_id "$POT_PROVIDER_IMAGE")
+  if [[ -n "$OLD_IMAGE_ID" ]]; then
+    OLD_POT_IMAGE_IDS["$OLD_IMAGE_ID"]=1
+  fi
+
+  local -a BOT_NAMES=()
+  local -A BOT_WAS_RUNNING=()
+  local NAME
+  mapfile -t BOT_NAMES < <(list_bot_container_names)
+  for NAME in "${BOT_NAMES[@]}"; do
+    BOT_WAS_RUNNING["$NAME"]=$(docker container inspect --format '{{.State.Running}}' "$NAME")
+    CONTAINER_IMAGE_ID=$(docker container inspect --format '{{.Image}}' "$NAME")
+    OLD_BOT_IMAGE_IDS["$CONTAINER_IMAGE_ID"]=1
+  done
+
+  local POT_CAN_RECREATE=0
+  local POT_WAS_RUNNING=false
+  if pot_globally_enabled && docker container inspect "$POT_PROVIDER_CONTAINER" >/dev/null 2>&1; then
+    local POT_CURRENT_IMAGE
+    POT_CURRENT_IMAGE=$(docker container inspect --format '{{.Config.Image}}' "$POT_PROVIDER_CONTAINER")
+    if [[ "$POT_CURRENT_IMAGE" == "$POT_PROVIDER_IMAGE" ]]; then
+      POT_CAN_RECREATE=1
+      POT_WAS_RUNNING=$(docker container inspect --format '{{.State.Running}}' "$POT_PROVIDER_CONTAINER")
+      CONTAINER_IMAGE_ID=$(docker container inspect --format '{{.Image}}' "$POT_PROVIDER_CONTAINER")
+      OLD_POT_IMAGE_IDS["$CONTAINER_IMAGE_ID"]=1
+    else
+      echo "Warning: '$POT_PROVIDER_CONTAINER' uses '$POT_CURRENT_IMAGE', so the helper will not replace it." >&2
+    fi
+  fi
+
+  echo "Pulling image $IMAGE_NAME..."
+  docker pull "$IMAGE_NAME"
+  NEW_BOT_IMAGE_ID=$(get_image_id "$IMAGE_NAME")
+  echo "Image $IMAGE_NAME is up to date."
+
+  if pot_globally_enabled; then
+    echo "Pulling PO Token Provider image $POT_PROVIDER_IMAGE..."
+    docker pull "$POT_PROVIDER_IMAGE"
+    NEW_POT_IMAGE_ID=$(get_image_id "$POT_PROVIDER_IMAGE")
+    echo "PO Token Provider image $POT_PROVIDER_IMAGE is up to date."
+    if [[ "$POT_CAN_RECREATE" -eq 1 ]]; then
+      recreate_pot_provider "$POT_WAS_RUNNING" || return 1
+    fi
+    for OLD_IMAGE_ID in "${!OLD_POT_IMAGE_IDS[@]}"; do
+      cleanup_replaced_image "$OLD_IMAGE_ID" "$NEW_POT_IMAGE_ID" "PO Token Provider"
+    done
+  else
+    echo "PO Token Provider is globally disabled; skipping its image pull and recreation."
+  fi
+
+  if [[ ${#BOT_NAMES[@]} -eq 0 ]]; then
+    echo "No existing $IMAGE_NAME bot containers need to be recreated."
+    for OLD_IMAGE_ID in "${!OLD_BOT_IMAGE_IDS[@]}"; do
+      cleanup_replaced_image "$OLD_IMAGE_ID" "$NEW_BOT_IMAGE_ID" "TTMediaBot"
+    done
+    return
+  fi
+
+  local FAILURES=0
+  for NAME in "${BOT_NAMES[@]}"; do
+    if ! recreate_bot_container "$NAME" "${BOT_WAS_RUNNING[$NAME]}"; then
+      ((FAILURES+=1))
+    fi
+  done
+
+  for OLD_IMAGE_ID in "${!OLD_BOT_IMAGE_IDS[@]}"; do
+    cleanup_replaced_image "$OLD_IMAGE_ID" "$NEW_BOT_IMAGE_ID" "TTMediaBot"
+  done
+
+  if [[ "$FAILURES" -ne 0 ]]; then
+    echo "$FAILURES bot container(s) could not be recreated; their previous containers were restored when possible." >&2
+    return 1
+  fi
+  echo "All bot containers now use the newly pulled image."
+}
+
+pot_globally_enabled() {
+  case "${POT_PROVIDER_ENABLED,,}" in
+    1|true|yes|on)
+      return 0
+      ;;
+    0|false|no|off)
+      return 1
+      ;;
+    *)
+      echo "Invalid TTMB_POT_ENABLED value '$POT_PROVIDER_ENABLED'. Use 1/0, true/false, yes/no, or on/off." >&2
+      exit 1
+      ;;
+  esac
+}
+
+pot_enabled_for_bot() {
+  local BOT_DIR="$1"
+  pot_globally_enabled && [[ ! -f "$BOT_DIR/$POT_PROVIDER_DISABLED_FILE" ]]
+}
+
+ensure_pot_provider_image_exists() {
+  if ! docker image inspect "$POT_PROVIDER_IMAGE" >/dev/null 2>&1; then
+    echo "PO Token Provider image $POT_PROVIDER_IMAGE not found locally, pulling..."
+    docker pull "$POT_PROVIDER_IMAGE"
+  fi
+}
+
+create_pot_provider_container() {
+  local START_CONTAINER="${1:-true}"
+  local -a PROVIDER_ARGS=(
+    --name "$POT_PROVIDER_CONTAINER"
+    --init
+    --restart unless-stopped
+    --label "io.ttmediabot.component=pot-provider"
+    -p "$POT_PROVIDER_BIND"
+    "$POT_PROVIDER_IMAGE"
+  )
+
+  if [[ "$START_CONTAINER" == "true" ]]; then
+    docker run -d "${PROVIDER_ARGS[@]}" >/dev/null
+  else
+    docker create "${PROVIDER_ARGS[@]}" >/dev/null
+  fi
+}
+
+ensure_pot_provider() {
+  ensure_pot_provider_image_exists
+
+  if docker container inspect "$POT_PROVIDER_CONTAINER" >/dev/null 2>&1; then
+    local CURRENT_IMAGE
+    CURRENT_IMAGE=$(docker container inspect --format '{{.Config.Image}}' "$POT_PROVIDER_CONTAINER")
+    if [[ "$CURRENT_IMAGE" != "$POT_PROVIDER_IMAGE" ]]; then
+      echo "Container name '$POT_PROVIDER_CONTAINER' is already used by image '$CURRENT_IMAGE'." >&2
+      echo "Set TTMB_POT_CONTAINER to another name or remove the conflicting container." >&2
+      return 1
+    fi
+
+    if [[ "$(docker container inspect --format '{{.State.Running}}' "$POT_PROVIDER_CONTAINER")" != "true" ]]; then
+      echo "Starting shared PO Token Provider container '$POT_PROVIDER_CONTAINER'..."
+      docker start "$POT_PROVIDER_CONTAINER" >/dev/null
+    else
+      echo "Shared PO Token Provider container '$POT_PROVIDER_CONTAINER' is already running."
+    fi
+    return
+  fi
+
+  echo "Creating shared PO Token Provider container '$POT_PROVIDER_CONTAINER'..."
+  if ! create_pot_provider_container true; then
+    echo "Unable to create the PO Token Provider. Check whether $POT_PROVIDER_BIND is already in use." >&2
+    return 1
+  fi
+  echo "Shared PO Token Provider is available at $POT_PROVIDER_URL."
+}
+
+recreate_pot_provider() {
+  local WAS_RUNNING="$1"
+  local BACKUP_CONTAINER="${POT_PROVIDER_CONTAINER}-ttmb-pull-backup"
+
+  if docker container inspect "$BACKUP_CONTAINER" >/dev/null 2>&1; then
+    echo "Cannot recreate the PO Token Provider because backup name '$BACKUP_CONTAINER' already exists." >&2
+    return 1
+  fi
+
+  echo "Recreating shared PO Token Provider with the newly pulled image..."
+  if [[ "$WAS_RUNNING" == "true" ]]; then
+    docker stop "$POT_PROVIDER_CONTAINER" >/dev/null || return 1
+  fi
+  if ! docker rename "$POT_PROVIDER_CONTAINER" "$BACKUP_CONTAINER"; then
+    if [[ "$WAS_RUNNING" == "true" ]]; then
+      docker start "$POT_PROVIDER_CONTAINER" >/dev/null || true
+    fi
+    return 1
+  fi
+
+  if create_pot_provider_container "$WAS_RUNNING"; then
+    if ! docker rm -f "$BACKUP_CONTAINER" >/dev/null; then
+      echo "Provider was recreated, but backup container '$BACKUP_CONTAINER' could not be removed." >&2
+      return 1
+    fi
+    echo "Shared PO Token Provider recreated successfully."
+    return
+  fi
+
+  echo "Provider recreation failed; restoring the previous container." >&2
+  docker rm -f "$POT_PROVIDER_CONTAINER" >/dev/null 2>&1 || true
+  docker rename "$BACKUP_CONTAINER" "$POT_PROVIDER_CONTAINER"
+  if [[ "$WAS_RUNNING" == "true" ]]; then
+    docker start "$POT_PROVIDER_CONTAINER" >/dev/null
+  fi
+  return 1
+}
+
+configure_bot_pot() {
+  local NAME="$1"
+  local ACTION="$2"
+  if [[ -z "$NAME" || -z "$ACTION" ]]; then
+    echo "Usage: sudo $0 pot <folder_name> <on|off|status>"
+    exit 1
+  fi
+
+  local BOT_DIR="./${NAME}"
+  local DISABLED_FILE="$BOT_DIR/$POT_PROVIDER_DISABLED_FILE"
+  if [[ ! -d "$BOT_DIR" ]]; then
+    echo "Folder '$BOT_DIR' not found."
+    exit 1
+  fi
+
+  case "${ACTION,,}" in
+    on)
+      rm -f -- "$DISABLED_FILE"
+      echo "PO Token Provider enabled for '$NAME'."
+      ;;
+    off)
+      touch "$DISABLED_FILE"
+      echo "PO Token Provider disabled for '$NAME'."
+      ;;
+    status)
+      if pot_enabled_for_bot "$BOT_DIR"; then
+        echo "PO Token Provider is enabled for '$NAME'."
+      else
+        echo "PO Token Provider is disabled for '$NAME'."
+      fi
+      return
+      ;;
+    *)
+      echo "Unknown PO Token Provider action '$ACTION'. Use on, off, or status." >&2
+      exit 1
+      ;;
+  esac
+
+  if docker container inspect "$NAME" >/dev/null 2>&1; then
+    echo "Recreate the bot container to apply this setting:"
+    echo "  sudo $0 stop $NAME"
+    echo "  sudo $0 run $NAME"
+  fi
+}
+
+pot_provider_status() {
+  if ! docker container inspect "$POT_PROVIDER_CONTAINER" >/dev/null 2>&1; then
+    echo "Shared PO Token Provider container '$POT_PROVIDER_CONTAINER' does not exist."
+    return
+  fi
+  docker ps -a --filter "name=^/${POT_PROVIDER_CONTAINER}$" \
+    --format "table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"
+}
+
+pot_provider_logs() {
+  if ! docker container inspect "$POT_PROVIDER_CONTAINER" >/dev/null 2>&1; then
+    echo "Shared PO Token Provider container '$POT_PROVIDER_CONTAINER' does not exist." >&2
+    exit 1
+  fi
+  docker logs -f "$POT_PROVIDER_CONTAINER"
 }
 
 create_bot_dir() {
@@ -185,12 +497,12 @@ EOL
   echo "$COOKIES_CONTENT" > "$BOT_DIR/cookies.txt"
 
   echo "Bot folder created at: $BOT_DIR"
-  echo "Run it with: $0 run ${BOT_NAME}"
+  echo "Run it with: sudo $0 run ${BOT_NAME}"
 }
 
 update_cookies() {
   local NAME="$1"
-  if [[ -z "$NAME" ]]; then echo "Usage: $0 cks <folder_name>"; exit 1; fi
+  if [[ -z "$NAME" ]]; then echo "Usage: sudo $0 cks <folder_name>"; exit 1; fi
   local BOT_DIR="./${NAME}"
   if [[ ! -d "$BOT_DIR" ]]; then echo "Folder '$BOT_DIR' not found."; exit 1; fi
 
@@ -222,7 +534,7 @@ update_all_cookies() {
   
   # Find all containers from this image
   local CONTAINERS
-  CONTAINERS=$(docker ps -a --filter "ancestor=$IMAGE_NAME" --format "{{.Names}}")
+  CONTAINERS=$(list_bot_container_names)
 
   if [[ -z "$CONTAINERS" ]]; then
       echo "No containers found."
@@ -243,57 +555,137 @@ update_all_cookies() {
   echo "Updated cookies for $COUNT bots."
 }
 
-update_containers() {
-  echo "Starting update process for all $IMAGE_NAME containers..."
-  
-  local CONTAINERS
-  CONTAINERS=$(docker ps -a --filter "ancestor=$IMAGE_NAME" --format "{{.Names}}")
-
-  if [[ -z "$CONTAINERS" ]]; then
-      echo "No containers found."
-      return
+build_updated_image() {
+  if docker container inspect "$UPDATE_BUILDER_CONTAINER" >/dev/null 2>&1; then
+    echo "Cannot update because temporary builder container '$UPDATE_BUILDER_CONTAINER' already exists." >&2
+    echo "Inspect and remove it before retrying." >&2
+    return 1
   fi
 
-  for NAME in $CONTAINERS; do
-      echo "---------------------------------------------------"
-      echo "Updating container: $NAME"
-      
-      # Check if container is running
-      if ! docker ps --filter "name=$NAME" --filter "status=running" --format "{{.Names}}" | grep -q "^$NAME$"; then
-          echo "Container $NAME is not running. Starting it temporarily..."
-          docker start "$NAME"
-      fi
-      
-      echo "Running pip install..."
-      docker exec -it "$NAME" pip install --no-cache-dir --user --upgrade -r requirements.txt
-      
-      echo "Restarting container $NAME..."
-      docker restart "$NAME"
-      
-      echo "Update complete for $NAME."
+  echo "Creating temporary dependency-update container..."
+  docker create \
+    --name "$UPDATE_BUILDER_CONTAINER" \
+    --user ttbot \
+    "$IMAGE_NAME" \
+    sh -c 'python -m pip install --no-cache-dir --user --upgrade -r requirements.txt' >/dev/null || return 1
+
+  echo "Updating dependencies once inside '$UPDATE_BUILDER_CONTAINER'..."
+  docker start -a "$UPDATE_BUILDER_CONTAINER" || true
+
+  local BUILDER_STATE
+  BUILDER_STATE=$(docker container inspect --format '{{.State.Status}}:{{.State.ExitCode}}' "$UPDATE_BUILDER_CONTAINER")
+  if [[ "$BUILDER_STATE" != "exited:0" ]]; then
+    echo "Dependency update failed with state '$BUILDER_STATE'. Removing temporary builder." >&2
+    docker rm -f "$UPDATE_BUILDER_CONTAINER" >/dev/null || true
+    return 1
+  fi
+
+  echo "Committing updated dependencies into image $IMAGE_NAME..."
+  if ! docker commit "$UPDATE_BUILDER_CONTAINER" "$IMAGE_NAME" >/dev/null; then
+    docker rm -f "$UPDATE_BUILDER_CONTAINER" >/dev/null || true
+    return 1
+  fi
+
+  if ! docker rm -f "$UPDATE_BUILDER_CONTAINER" >/dev/null; then
+    echo "Updated image was created, but temporary builder '$UPDATE_BUILDER_CONTAINER' could not be removed." >&2
+    return 1
+  fi
+  echo "Temporary update container removed."
+}
+
+update_containers() {
+  local TARGET="${1:---all}"
+  local -a BOT_NAMES=()
+  local -A BOT_WAS_RUNNING=()
+  local -A OLD_IMAGE_IDS=()
+  local NAME CONFIG_IMAGE CONTAINER_IMAGE_ID OLD_IMAGE_ID NEW_IMAGE_ID
+
+  if [[ "$TARGET" == "--all" ]]; then
+    mapfile -t BOT_NAMES < <(list_bot_container_names)
+  elif [[ "$TARGET" == --* ]]; then
+    echo "Unknown update option '$TARGET'. Use --all or a container name." >&2
+    return 1
+  else
+    if ! docker container inspect "$TARGET" >/dev/null 2>&1; then
+      echo "Container '$TARGET' does not exist." >&2
+      return 1
+    fi
+    CONFIG_IMAGE=$(docker container inspect --format '{{.Config.Image}}' "$TARGET")
+    if [[ "$CONFIG_IMAGE" != "$IMAGE_NAME" ]]; then
+      echo "Container '$TARGET' does not use managed image $IMAGE_NAME." >&2
+      return 1
+    fi
+    BOT_NAMES=("$TARGET")
+  fi
+
+  if [[ ${#BOT_NAMES[@]} -eq 0 ]]; then
+    echo "No $IMAGE_NAME bot containers found to update."
+    return
+  fi
+
+  for NAME in "${BOT_NAMES[@]}"; do
+    BOT_WAS_RUNNING["$NAME"]=$(docker container inspect --format '{{.State.Running}}' "$NAME")
+    CONTAINER_IMAGE_ID=$(docker container inspect --format '{{.Image}}' "$NAME")
+    OLD_IMAGE_IDS["$CONTAINER_IMAGE_ID"]=1
   done
-  echo "---------------------------------------------------"
-  echo "All containers updated."
+
+  ensure_image_exists || return 1
+  OLD_IMAGE_ID=$(get_image_id "$IMAGE_NAME")
+  if [[ -n "$OLD_IMAGE_ID" ]]; then
+    OLD_IMAGE_IDS["$OLD_IMAGE_ID"]=1
+  fi
+
+  build_updated_image || return 1
+  NEW_IMAGE_ID=$(get_image_id "$IMAGE_NAME")
+  if [[ -z "$NEW_IMAGE_ID" || "$NEW_IMAGE_ID" == "$OLD_IMAGE_ID" ]]; then
+    echo "Updated image was not created correctly; existing containers were left unchanged." >&2
+    return 1
+  fi
+
+  local FAILURES=0
+  for NAME in "${BOT_NAMES[@]}"; do
+    if ! recreate_bot_container "$NAME" "${BOT_WAS_RUNNING[$NAME]}"; then
+      ((FAILURES+=1))
+    fi
+  done
+
+  for OLD_IMAGE_ID in "${!OLD_IMAGE_IDS[@]}"; do
+    cleanup_replaced_image "$OLD_IMAGE_ID" "$NEW_IMAGE_ID" "TTMediaBot"
+  done
+
+  if [[ "$FAILURES" -ne 0 ]]; then
+    echo "$FAILURES bot container(s) could not be recreated; previous containers were restored when possible." >&2
+    return 1
+  fi
+
+  if [[ "$TARGET" == "--all" ]]; then
+    echo "Updated image created and all bot containers recreated successfully."
+  else
+    echo "Updated image created and bot container '$TARGET' recreated successfully."
+  fi
 }
 
 run_bot_from_dir() {
   local DIR="$1"
+  local START_CONTAINER="${2:-true}"
   if [[ -z "$DIR" ]]; then
-    echo "Usage: $0 run <folder_name>"; exit 1
+    echo "Usage: sudo $0 run <folder_name>"
+    return 1
   fi
   local BOT_DIR="./${DIR}"
   if [[ ! -d "$BOT_DIR" ]]; then
-    echo "Folder '$BOT_DIR' not found (it must be next to this script)."; exit 1
+    echo "Folder '$BOT_DIR' not found (it must be next to this script)."
+    return 1
   fi
-  ensure_image_exists
+  ensure_image_exists || return 1
 
   local NAME
   NAME="$(basename "$DIR")"
 
-  local DOCKER_LIMITS=""
+  local -a DOCKER_LIMITS=()
   if [[ -f "$BOT_DIR/limit.txt" ]]; then
-    DOCKER_LIMITS=$(cat "$BOT_DIR/limit.txt")
-    echo "Applying resource limits: $DOCKER_LIMITS"
+    read -r -a DOCKER_LIMITS < "$BOT_DIR/limit.txt"
+    echo "Applying resource limits: ${DOCKER_LIMITS[*]}"
   fi
 
   local -a RUNTIME_ENV=(
@@ -301,38 +693,105 @@ run_bot_from_dir() {
     -e "TTMEDIABOT_SUPPRESS_NATIVE_AUDIO_STDERR=1"
   )
 
+  if pot_enabled_for_bot "$BOT_DIR"; then
+    if [[ "$START_CONTAINER" == "true" ]]; then
+      ensure_pot_provider || return 1
+    fi
+    RUNTIME_ENV+=(
+      -e "TTMEDIABOT_YTDLP_POT_PROVIDER_URL=$POT_PROVIDER_URL"
+    )
+    echo "PO Token Provider enabled for '$NAME': $POT_PROVIDER_URL"
+  else
+    RUNTIME_ENV+=(
+      -e "YTDLP_NO_PLUGINS=1"
+    )
+    echo "PO Token Provider disabled for '$NAME'; yt-dlp plugins will not be loaded."
+  fi
+
   docker run --rm --network host -v "${BOT_DIR}:/home/ttbot/data" --user root "$IMAGE_NAME" \
-    chown -R ttbot:ttbot /home/ttbot/data
+    chown -R ttbot:ttbot /home/ttbot/data || return 1
 
-  docker run -d \
-    --name "$NAME" \
-    --network host \
-    --restart unless-stopped \
-    ${DOCKER_LIMITS} \
-    -v "${BOT_DIR}:/home/ttbot/data" \
-    "${RUNTIME_ENV[@]}" \
-    "$IMAGE_NAME" \
+  local -a BOT_CONTAINER_ARGS=(
+    --name "$NAME"
+    --network host
+    --restart unless-stopped
+    --label "io.ttmediabot.component=bot"
+    "${DOCKER_LIMITS[@]}"
+    -v "${BOT_DIR}:/home/ttbot/data"
+    "${RUNTIME_ENV[@]}"
+    "$IMAGE_NAME"
     sh -c "$TTMB_RUNTIME_CMD"
+  )
 
-  echo "Container '$NAME' started with host networking, using data dir: $BOT_DIR"
+  if [[ "$START_CONTAINER" == "true" ]]; then
+    docker run -d "${BOT_CONTAINER_ARGS[@]}" >/dev/null || return 1
+    echo "Container '$NAME' started with host networking, using data dir: $BOT_DIR"
+  else
+    docker create "${BOT_CONTAINER_ARGS[@]}" >/dev/null || return 1
+    echo "Container '$NAME' recreated in stopped state, using data dir: $BOT_DIR"
+  fi
+}
+
+recreate_bot_container() {
+  local NAME="$1"
+  local WAS_RUNNING="$2"
+  local BOT_DIR="./${NAME}"
+  local BACKUP_CONTAINER="${NAME}-ttmb-pull-backup"
+
+  if [[ ! -d "$BOT_DIR" ]]; then
+    echo "Cannot recreate '$NAME': folder '$BOT_DIR' is missing. The existing container was left unchanged." >&2
+    return 1
+  fi
+  if docker container inspect "$BACKUP_CONTAINER" >/dev/null 2>&1; then
+    echo "Cannot recreate '$NAME': backup container '$BACKUP_CONTAINER' already exists." >&2
+    return 1
+  fi
+
+  echo "Recreating bot container '$NAME' with the newly pulled image..."
+  if [[ "$WAS_RUNNING" == "true" ]]; then
+    docker stop "$NAME" >/dev/null || return 1
+  fi
+  if ! docker rename "$NAME" "$BACKUP_CONTAINER"; then
+    if [[ "$WAS_RUNNING" == "true" ]]; then
+      docker start "$NAME" >/dev/null || true
+    fi
+    return 1
+  fi
+
+  if run_bot_from_dir "$NAME" "$WAS_RUNNING"; then
+    if ! docker rm -f "$BACKUP_CONTAINER" >/dev/null; then
+      echo "Bot '$NAME' uses the new image, but backup container '$BACKUP_CONTAINER' could not be removed." >&2
+      return 1
+    fi
+    echo "Bot container '$NAME' recreated successfully."
+    return
+  fi
+
+  echo "Recreation of '$NAME' failed; restoring the previous container." >&2
+  docker rm -f "$NAME" >/dev/null 2>&1 || true
+  docker rename "$BACKUP_CONTAINER" "$NAME"
+  if [[ "$WAS_RUNNING" == "true" ]]; then
+    docker start "$NAME" >/dev/null
+  fi
+  return 1
 }
 
 stop_bot() {
   local NAME="$1"
-  if [[ -z "$NAME" ]]; then echo "Usage: $0 stop <container_name>"; exit 1; fi
+  if [[ -z "$NAME" ]]; then echo "Usage: sudo $0 stop <container_name>"; exit 1; fi
   docker rm -f "$NAME" || true
   echo "Stopped (and removed) container: $NAME"
 }
 
 logs_bot() {
   local NAME="$1"
-  if [[ -z "$NAME" ]]; then echo "Usage: $0 logs <container_name>"; exit 1; fi
+  if [[ -z "$NAME" ]]; then echo "Usage: sudo $0 logs <container_name>"; exit 1; fi
   docker logs -f "$NAME"
 }
 
 limit_bot() {
   local NAME="$1"
-  if [[ -z "$NAME" ]]; then echo "Usage: $0 limit <folder_name>"; exit 1; fi
+  if [[ -z "$NAME" ]]; then echo "Usage: sudo $0 limit <folder_name>"; exit 1; fi
   local BOT_DIR="./${NAME}"
   if [[ ! -d "$BOT_DIR" ]]; then echo "Folder '$BOT_DIR' not found."; exit 1; fi
 
@@ -375,7 +834,16 @@ list_bot_dirs() {
 
 list_bot_containers() {
   echo "Containers using image $IMAGE_NAME:"
-  docker ps -a --filter "ancestor=$IMAGE_NAME" --format "table {{.Names}}\t{{.Status}}\t{{.CreatedAt}}"
+  local -a CONTAINERS=()
+  local NAME
+  mapfile -t CONTAINERS < <(list_bot_container_names)
+  if [[ ${#CONTAINERS[@]} -eq 0 ]]; then
+    echo "No containers found."
+    return
+  fi
+  for NAME in "${CONTAINERS[@]}"; do
+    docker ps -a --filter "name=^/${NAME}$" --format "{{.Names}}\t{{.Status}}\t{{.CreatedAt}}"
+  done
 }
 
 need_root
@@ -403,7 +871,7 @@ case "${CMD}" in
     list_bot_dirs
     ;;
   pull)
-    ensure_image_exists
+    pull_image
     ;;
   ps)
     list_bot_containers
@@ -416,35 +884,63 @@ case "${CMD}" in
     update_all_cookies
     ;;
   update)
-    update_containers
+    shift || true
+    update_containers "${1:---all}"
     ;;
   limit)
     shift || true
     limit_bot "${1:-}"
     ;;
+  pot)
+    shift || true
+    configure_bot_pot "${1:-}" "${2:-}"
+    ;;
+  pot-status)
+    pot_provider_status
+    ;;
+  pot-logs)
+    pot_provider_logs
+    ;;
   *)
     cat <<USAGE
 Usage:
-  $0 new              Create a new bot folder (config.json + cookies.txt)
-  $0 run <folder>     Run container using folder (next to this script), container name = folder
-  $0 stop <name>      Stop & remove container by name
-  $0 logs <name>      Tail logs from container
-  $0 ls               List bot folders adjacent to this script
-  $0 pull             Pull or verify Docker image ($IMAGE_NAME)
-  $0 ps               List containers using image $IMAGE_NAME
-  $0 limit <folder>   Set resource limits (CPU/Memory) for a bot folder
-  $0 cks <folder>     Update cookies.txt for a specific bot folder
-  $0 cks-all          Update cookies.txt for ALL bot folders (bulk update)
-  $0 update           Update pip requirements and restart all bot containers
+  sudo $0 new              Create a new bot folder (config.json + cookies.txt)
+  sudo $0 run <folder>     Run container using folder (next to this script), container name = folder
+  sudo $0 stop <name>      Stop & remove container by name
+  sudo $0 logs <name>      Tail logs from container
+  sudo $0 ls               List bot folders adjacent to this script
+  sudo $0 pull             Pull images and force-recreate existing managed containers
+  sudo $0 ps               List containers using image $IMAGE_NAME
+  sudo $0 limit <folder>   Set resource limits (CPU/Memory) for a bot folder
+  sudo $0 cks <folder>     Update cookies.txt for a specific bot folder
+  sudo $0 cks-all          Update cookies.txt for ALL bot folders (bulk update)
+  sudo $0 update [--all|<name>]
+                            Build one updated image, then recreate all or one bot
+  sudo $0 pot <folder> <on|off|status>
+                       Configure PO Token Provider for one bot (default: on)
+  sudo $0 pot-status       Show the shared PO Token Provider container status
+  sudo $0 pot-logs         Tail logs from the shared PO Token Provider
 
 Env:
   TTMB_TAG            Override image tag (default: $IMAGE_TAG)
+  TTMB_POT_ENABLED    Enable provider globally: 1/0 (default: 1)
+  TTMB_POT_IMAGE      Override provider image (default: $POT_PROVIDER_IMAGE)
+  TTMB_POT_CONTAINER  Override provider container name (default: $POT_PROVIDER_CONTAINER)
+  TTMB_POT_URL        URL passed to TTMediaBot (default: $POT_PROVIDER_URL)
+  TTMB_POT_BIND       Docker port binding (default: $POT_PROVIDER_BIND)
+  TTMB_UPDATE_CONTAINER
+                       Override temporary update container (default: $UPDATE_BUILDER_CONTAINER)
 
 Examples:
   sudo $0 pull
   sudo $0 new
   sudo $0 run ttbot
   sudo $0 logs ttbot
+  sudo $0 update --all
+  sudo $0 update ttbot
+  sudo $0 pot premiumbot off
+  sudo $0 stop premiumbot && sudo $0 run premiumbot
+  sudo TTMB_POT_ENABLED=0 $0 run premiumbot
   sudo TTMB_TAG=v19.0 $0 run mybot
 USAGE
     ;;
